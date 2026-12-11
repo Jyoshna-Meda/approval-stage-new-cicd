@@ -805,18 +805,27 @@ println "PYTHON_POD_TEMPLATE_OK:" + podLabel + ":" + pythonImage
         branch: Optional[str] = None,
         is_multibranch: bool = False,
     ) -> Dict[str, Any]:
-        if is_multibranch and branch:
-            job_path = f"/job/{quote(job_name, safe='')}/job/{quote(branch, safe='')}"
-        else:
-            job_path = f"/job/{quote(job_name, safe='')}"
+        job_paths = self._branch_job_paths(job_name, branch, is_multibranch)
 
         with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
-            resp = client.get(
-                f"{self.base_url}{job_path}/{build_number}/api/json",
-                auth=self.auth,
-            )
-            if resp.status_code >= 400:
-                self._raise_error(resp, f"get_build_details({job_path}#{build_number})")
+            matched_job_path = job_paths[0]
+            resp: Optional[httpx.Response] = None
+            for idx, job_path in enumerate(job_paths):
+                resp = client.get(
+                    f"{self.base_url}{job_path}/{build_number}/api/json",
+                    auth=self.auth,
+                )
+                matched_job_path = job_path
+                if resp.status_code == 404 and idx + 1 < len(job_paths):
+                    continue
+                if resp.status_code >= 400:
+                    self._raise_error(resp, f"get_build_details({job_path}#{build_number})")
+                break
+            if resp is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Jenkins API failure during get_build_details({job_name}#{build_number})",
+                )
             details = resp.json()
 
             # Extract Git commit SHA, message, author if present in Jenkins actions/changeSets
@@ -859,7 +868,7 @@ println "PYTHON_POD_TEMPLATE_OK:" + podLabel + ":" + pythonImage
                 details["commit_author"] = commit_author
 
             wfapi_resp = client.get(
-                f"{self.base_url}{job_path}/{build_number}/wfapi/describe",
+                f"{self.base_url}{matched_job_path}/{build_number}/wfapi/describe",
                 auth=self.auth,
             )
             stages = wfapi_resp.json().get("stages", []) if wfapi_resp.status_code == 200 else []
@@ -944,13 +953,35 @@ println "PYTHON_POD_TEMPLATE_OK:" + podLabel + ":" + pythonImage
                 self._raise_error(resp, f"stop_build({job_path}#{build_number})")
 
     def _branch_job_paths(self, job_name: str, branch: Optional[str], is_multibranch: bool) -> List[str]:
-        if is_multibranch and branch:
-            single = f"/job/{quote(job_name, safe='')}/job/{quote(branch, safe='')}"
-            if "/" in branch:
-                double = f"/job/{quote(job_name, safe='')}/job/{quote(quote(branch, safe=''), safe='')}"
-                return [single, double]
-            return [single]
-        return [f"/job/{quote(job_name, safe='')}"]
+        clean_job = (job_name or "").strip().strip("/")
+        base_paths = [f"/job/{quote(clean_job, safe='')}"]
+        if "/" in clean_job:
+            parts = [quote(p, safe="") for p in clean_job.split("/") if p]
+            if len(parts) > 1:
+                base_paths.append("/job/" + "/job/".join(parts))
+
+        if not (is_multibranch and branch):
+            return base_paths
+
+        raw_branch = branch.strip()
+        branch_candidates = [raw_branch]
+        for prefix in ("refs/heads/", "origin/"):
+            if raw_branch.startswith(prefix) and len(raw_branch) > len(prefix):
+                stripped = raw_branch[len(prefix) :]
+                if stripped not in branch_candidates:
+                    branch_candidates.append(stripped)
+
+        paths: List[str] = []
+        for base in base_paths:
+            for br in branch_candidates:
+                single = f"{base}/job/{quote(br, safe='')}"
+                if single not in paths:
+                    paths.append(single)
+                if "/" in br:
+                    double = f"{base}/job/{quote(quote(br, safe=''), safe='')}"
+                    if double not in paths:
+                        paths.append(double)
+        return paths
 
     def get_pending_input_actions(
         self,
@@ -1048,3 +1079,4 @@ println "PYTHON_POD_TEMPLATE_OK:" + podLabel + ":" + pythonImage
                 content=raw_body,
             )
             return resp.status_code
+

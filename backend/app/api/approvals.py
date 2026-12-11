@@ -63,7 +63,7 @@ def list_workspace_users(
                 "full_name": u.full_name,
                 "email": u.email,
                 "role": u.role,
-                "jenkins_username": _resolve_jenkins_username(u.username),
+                "jenkins_username": _resolve_jenkins_username(u.username, {}).get("jenkins_username"),
             }
             for u in scoped
         ]
@@ -107,13 +107,15 @@ def post_approval_review_decision(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return submit_approval_review_decision(
-        db,
-        user,
-        approval_token=body.approval_token,
-        decision=body.decision,
-        comment=body.comment,
-    )
+    return {
+        "approval": submit_approval_review_decision(
+            db,
+            user,
+            approval_token=body.approval_token,
+            decision=body.decision,
+            comment=body.comment,
+        )
+    }
 
 
 @router.get("/api/pipelines/{pipeline_id}/builds/{build_number}/approvals")
@@ -175,3 +177,4 @@ def reject_build_gate(
         comment=body.comment,
     )
     return {"approval": rec}
+

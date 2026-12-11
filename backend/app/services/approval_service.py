@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,11 +22,67 @@ from app.services.instance_resolver import resolve_jenkins_instance
 from app.services.jenkins_service import JenkinsClient
 from app.services.notification_connector_service import _resolve_jenkins_username
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
 def _slugify_gate(value: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", (value or "").strip().lower()).strip("-") or "approval"
+
+
+def _strip_branch_prefix(value: str) -> str:
+    clean = (value or "").strip()
+    for prefix in ("refs/heads/", "origin/"):
+        if clean.startswith(prefix) and len(clean) > len(prefix):
+            clean = clean[len(prefix) :]
+    return clean
+
+
+def _lookup_branch_entry(branch_configs: Dict[str, Any], branch: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    if not isinstance(branch_configs, dict) or not branch_configs:
+        return None, {}
+    raw = (branch or "").strip()
+    stripped = _strip_branch_prefix(raw)
+    for cand in (raw, stripped):
+        if cand and cand in branch_configs and isinstance(branch_configs[cand], dict):
+            return cand, branch_configs[cand]
+    lower_map = {
+        str(k).strip().lower(): (str(k), v)
+        for k, v in branch_configs.items()
+        if isinstance(v, dict)
+    }
+    for cand in (raw, stripped):
+        if cand and cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    return None, {}
+
+
+def _resolve_stages_from_branch_node(
+    branch_cfg: Dict[str, Any],
+    shared_stages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if isinstance(branch_cfg.get("stages"), list) and branch_cfg.get("stages"):
+        return branch_cfg["stages"]
+    nodes = branch_cfg.get("nodes")
+    if isinstance(nodes, list) and nodes:
+        shared_by_id = {
+            str(st.get("id") or ""): st
+            for st in (shared_stages or [])
+            if isinstance(st, dict) and st.get("id")
+        }
+        resolved: List[Dict[str, Any]] = []
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("enabled") is False:
+                continue
+            if node.get("kind") == "local" and isinstance(node.get("stage"), dict):
+                resolved.append(node["stage"])
+            else:
+                sh_id = str(node.get("sharedStageId") or "")
+                if sh_id and sh_id in shared_by_id:
+                    resolved.append(shared_by_id[sh_id])
+        if resolved:
+            return resolved
+    return []
 
 
 def _timeout_to_minutes(value: Any, unit: str) -> int:
@@ -41,13 +98,45 @@ def _timeout_to_minutes(value: Any, unit: str) -> int:
     return num
 
 
-def _extract_branch_approval_stages(pipeline_cfg: Dict[str, Any], branch: str) -> List[Dict[str, Any]]:
-    mb = pipeline_cfg.get("multibranchConfig") or {}
-    branch_cfg = (mb.get("branchConfigs") or {}).get(branch) or {}
-    stages = branch_cfg.get("stages") or mb.get("sharedStages") or pipeline_cfg.get("stages") or []
+def _extract_branch_approval_stages(
+    pipeline_cfg: Dict[str, Any],
+    branch: str,
+    branch_cfg_root: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    bcfg_root = branch_cfg_root or {}
+    pcfg = pipeline_cfg or {}
+    mb = pcfg.get("multibranchConfig") or {}
+
+    merged_branch_configs: Dict[str, Any] = {}
+    if isinstance(mb.get("branchConfigs"), dict):
+        merged_branch_configs.update(mb["branchConfigs"])
+    if isinstance(bcfg_root.get("branchConfigs"), dict):
+        merged_branch_configs.update(bcfg_root["branchConfigs"])
+
+    shared_stages = (
+        bcfg_root.get("sharedStages")
+        or mb.get("sharedStages")
+        or []
+    )
+    _, matched_branch_cfg = _lookup_branch_entry(merged_branch_configs, branch)
+    stages = (
+        _resolve_stages_from_branch_node(matched_branch_cfg, shared_stages)
+        or shared_stages
+        or pcfg.get("stages")
+        or []
+    )
+    if not stages and len(merged_branch_configs) == 1:
+        only_entry = next(iter(merged_branch_configs.values()))
+        if isinstance(only_entry, dict):
+            stages = _resolve_stages_from_branch_node(only_entry, shared_stages)
+
     out: List[Dict[str, Any]] = []
     for st in stages:
+        if not isinstance(st, dict):
+            continue
         for s in st.get("steps") or []:
+            if not isinstance(s, dict):
+                continue
             if s.get("enabled") is not False and s.get("type") in (
                 "ManualApproval",
                 "EnvironmentApproval",
@@ -76,7 +165,8 @@ def _extract_branch_approval_stages(pipeline_cfg: Dict[str, Any], branch: str) -
                     if not token:
                         continue
                     detail = detail_map.get(token) or detail_map.get(token.lower()) or {}
-                    j_user = _resolve_jenkins_username(token, detail_map)
+                    j_info = _resolve_jenkins_username(token, detail_map)
+                    j_user = j_info.get("jenkins_username") if isinstance(j_info, dict) else str(j_info)
                     approvers.append(
                         {
                             "user_id": detail.get("userId") or detail.get("user_id"),
@@ -91,6 +181,7 @@ def _extract_branch_approval_stages(pipeline_cfg: Dict[str, Any], branch: str) -
                 out.append(
                     {
                         "stage_name": st.get("name") or s.get("name") or "Approval",
+                        "step_name": s.get("name") or approval_name,
                         "approval_name": approval_name,
                         "approval_message": c.get("approvalMessage") or f"Approve {approval_name}?",
                         "access_mode": c.get("accessMode") or "native_jenkins",
@@ -166,13 +257,17 @@ def _match_pending_input_for_gate(
         str(gate.get("approval_message") or "").strip().lower(),
         str(gate.get("approval_name") or "").strip().lower(),
         str(gate.get("stage_name") or "").strip().lower(),
+        str(gate.get("step_name") or "").strip().lower(),
     } - {""}
     for inp in valid_inputs:
         msg = str(inp.get("message") or "").strip().lower()
-        if msg and msg in gate_msgs:
+        inp_stage = str(inp.get("stage") or "").strip().lower()
+        if (msg and msg in gate_msgs) or (inp_stage and inp_stage in gate_msgs):
             return inp
 
     if wf_st is not None and str(wf_st.get("status") or "").upper() in ("PAUSED_PENDING_INPUT", "IN_PROGRESS"):
+        return valid_inputs[0]
+    if wf_st is None and total_gates == 1 and len(valid_inputs) == 1:
         return valid_inputs[0]
     if wf_st is None and not wf_stages and total_gates == 1:
         return valid_inputs[0]
@@ -208,6 +303,98 @@ def _compute_gate_expiry(
     return expires_at, now > expires_at
 
 
+def _resolve_target_branch(
+    db: Session,
+    sub_id: str,
+    pipeline: Pipeline,
+    build_number: int,
+    branch: Optional[str],
+) -> str:
+    bcfg_root = pipeline.branch_configuration or {}
+    pcfg = pipeline.pipeline_configuration or {}
+    mb = pcfg.get("multibranchConfig") or {}
+
+    raw = (branch or "").strip()
+    if raw.lower() in ("null", "none", "undefined"):
+        raw = ""
+    stripped = _strip_branch_prefix(raw)
+
+    known_branches: List[str] = []
+    for candidate_list in (
+        bcfg_root.get("selectedBranches") or [],
+        list((bcfg_root.get("branchConfigs") or {}).keys()),
+        mb.get("selectedBranches") or [],
+        list((mb.get("branchConfigs") or {}).keys()),
+        [
+            bcfg_root.get("branch"),
+            pcfg.get("singleBranch"),
+            (pcfg.get("singleBranchRepo") or {}).get("branch"),
+        ],
+    ):
+        for b in candidate_list:
+            b_str = str(b or "").strip()
+            if b_str and b_str not in known_branches:
+                known_branches.append(b_str)
+
+    if raw:
+        if raw in known_branches:
+            return raw
+        if stripped in known_branches:
+            return stripped
+        known_lower = {kb.lower(): kb for kb in known_branches}
+        if raw.lower() in known_lower:
+            return known_lower[raw.lower()]
+        if stripped.lower() in known_lower:
+            return known_lower[stripped.lower()]
+
+    # Check if an existing BuildApprovalRecord or PipelineExecutionRecord exists for this build
+    existing_build_rows = (
+        db.query(BuildApprovalRecord)
+        .filter(
+            BuildApprovalRecord.subscription_id == sub_id,
+            BuildApprovalRecord.pipeline_id == pipeline.id,
+            BuildApprovalRecord.build_number == build_number,
+        )
+        .all()
+    )
+    if existing_build_rows:
+        if not raw:
+            return existing_build_rows[0].branch
+        for row in existing_build_rows:
+            rb = (row.branch or "").strip()
+            if rb == raw or rb == stripped or _strip_branch_prefix(rb).lower() == stripped.lower():
+                return rb
+
+    exec_row = (
+        db.query(PipelineExecutionRecord)
+        .filter(
+            PipelineExecutionRecord.subscription_id == sub_id,
+            PipelineExecutionRecord.pipeline_id == pipeline.id,
+            PipelineExecutionRecord.build_number == build_number,
+        )
+        .order_by(PipelineExecutionRecord.started_at.desc())
+        .first()
+    )
+    if exec_row and exec_row.branch:
+        eb = exec_row.branch.strip()
+        if not raw or eb == raw or eb == stripped or _strip_branch_prefix(eb).lower() == stripped.lower():
+            return eb
+
+    if stripped:
+        return stripped
+    return known_branches[0] if known_branches else "main"
+
+
+def _lookup_wf_stage(wf_stages: Dict[str, Dict[str, Any]], stage_name: str) -> Optional[Dict[str, Any]]:
+    if stage_name in wf_stages:
+        return wf_stages[stage_name]
+    lower_target = stage_name.strip().lower()
+    for key, val in wf_stages.items():
+        if key.strip().lower() == lower_target:
+            return val
+    return None
+
+
 def _sync_build_approvals_internal(
     db: Session,
     sub: Subscription,
@@ -224,22 +411,47 @@ def _sync_build_approvals_internal(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pipeline not found.")
 
     is_mb = pipeline.pipeline_type == "Multibranch"
-    target_branch = branch or ((pipeline.branch_configuration or {}).get("selectedBranches") or ["main"])[0]
-    configured_gates = _extract_branch_approval_stages(pipeline.pipeline_configuration or {}, target_branch)
+    target_branch = _resolve_target_branch(db, sub.id, pipeline, build_number, branch)
+    configured_gates = _extract_branch_approval_stages(
+        pipeline.pipeline_configuration or {},
+        target_branch,
+        branch_cfg_root=pipeline.branch_configuration or {},
+    )
 
     pending_inputs: List[Dict[str, Any]] = []
     build_details: Dict[str, Any] = {}
+    client: Optional[JenkinsClient] = None
     try:
         j_cfg = resolve_jenkins_instance(db, sub.id, expected_instance_id=pipeline.jenkins_instance_id)
         client = JenkinsClient(j_cfg)
-        pending_inputs = client.get_pending_input_actions(
-            pipeline.jenkins_job_path, build_number, branch=target_branch, is_multibranch=is_mb
-        )
-        build_details = client.get_build_details(
-            pipeline.jenkins_job_path, build_number, branch=target_branch, is_multibranch=is_mb
-        )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Unable to resolve Jenkins instance for pipeline %s: %s", pipeline.id, exc)
+
+    if client is not None:
+        try:
+            pending_inputs = client.get_pending_input_actions(
+                pipeline.jenkins_job_path, build_number, branch=target_branch, is_multibranch=is_mb
+            )
+        except Exception as exc:
+            logger.warning(
+                "Jenkins pendingInputActions lookup failed for %s#%s (%s): %s",
+                pipeline.jenkins_job_path,
+                build_number,
+                target_branch,
+                exc,
+            )
+        try:
+            build_details = client.get_build_details(
+                pipeline.jenkins_job_path, build_number, branch=target_branch, is_multibranch=is_mb
+            )
+        except Exception as exc:
+            logger.warning(
+                "Jenkins get_build_details lookup failed for %s#%s (%s): %s",
+                pipeline.jenkins_job_path,
+                build_number,
+                target_branch,
+                exc,
+            )
 
     wf_stages = {
         str(st.get("name") or ""): st
@@ -260,10 +472,11 @@ def _sync_build_approvals_internal(
         .all()
     )
     by_stage = {r.stage_name: r for r in existing_rows}
+    by_stage_lower = {r.stage_name.strip().lower(): r for r in existing_rows}
 
     for gate in configured_gates:
         st_name = gate["stage_name"]
-        wf_st = wf_stages.get(st_name)
+        wf_st = _lookup_wf_stage(wf_stages, st_name)
         matched_input = _match_pending_input_for_gate(
             gate=gate,
             wf_st=wf_st,
@@ -272,8 +485,24 @@ def _sync_build_approvals_internal(
             total_gates=len(configured_gates),
         )
 
-        rec = by_stage.get(st_name)
-        if not rec and (matched_input or wf_st):
+        rec = by_stage.get(st_name) or by_stage_lower.get(st_name.strip().lower())
+        if not rec:
+            wf_status = str((wf_st or {}).get("status") or "").upper()
+            if matched_input or wf_status == "PAUSED_PENDING_INPUT":
+                initial_status = "WaitingApproval"
+            elif wf_status == "SUCCESS":
+                initial_status = "Approved"
+            elif wf_status == "FAILED":
+                initial_status = "Rejected"
+            elif wf_status == "ABORTED":
+                initial_status = "Aborted"
+            elif not is_building and build_result == "ABORTED":
+                initial_status = "Aborted"
+            elif not is_building and build_result == "FAILURE":
+                initial_status = "Rejected"
+            else:
+                initial_status = "Pending"
+
             rec = BuildApprovalRecord(
                 subscription_id=sub.id,
                 pipeline_id=pipeline.id,
@@ -294,10 +523,11 @@ def _sync_build_approvals_internal(
                 rejection_strategy=gate["rejection_strategy"],
                 timeout_behavior=gate["timeout_behavior"],
                 timeout_minutes=gate["timeout_minutes"],
-                status="WaitingApproval" if matched_input else "Pending",
+                status=initial_status,
             )
             db.add(rec)
             by_stage[st_name] = rec
+            by_stage_lower[st_name.strip().lower()] = rec
 
         if rec:
             if matched_input and (wf_st is None or wf_st.get("status") in ("PAUSED_PENDING_INPUT", "IN_PROGRESS")):
@@ -329,20 +559,29 @@ def _sync_build_approvals_internal(
         ]
         if unmatched and not by_stage:
             inp = unmatched[0]
+            paused_wf = next(
+                (
+                    st_name
+                    for st_name, st_obj in wf_stages.items()
+                    if str(st_obj.get("status") or "").upper() == "PAUSED_PENDING_INPUT"
+                ),
+                None,
+            )
+            fallback_stage = str(inp.get("stage") or paused_wf or "Manual Approval")
             rec = BuildApprovalRecord(
                 subscription_id=sub.id,
                 pipeline_id=pipeline.id,
                 branch=target_branch,
                 build_number=build_number,
-                stage_name="Manual Approval",
-                approval_name=str(inp.get("message") or "Manual Approval"),
+                stage_name=fallback_stage,
+                approval_name=str(inp.get("message") or fallback_stage),
                 jenkins_input_id=str(inp.get("id") or ""),
                 jenkins_proceed_url=str(inp.get("proceedUrl") or ""),
                 jenkins_abort_url=str(inp.get("abortUrl") or ""),
                 status="WaitingApproval",
             )
             db.add(rec)
-            by_stage["Manual Approval"] = rec
+            by_stage[fallback_stage] = rec
 
     db.commit()
     rows = (
@@ -375,7 +614,12 @@ def _user_is_authorized_approver(user: User, authorized_list: List[Any]) -> bool
         return True
     if user.role == "admin":
         return True
-    resolved_j_user = _resolve_jenkins_username(user.username or "")
+    resolved_info = _resolve_jenkins_username(user.username or "", {})
+    resolved_j_user = (
+        resolved_info.get("jenkins_username", "")
+        if isinstance(resolved_info, dict)
+        else str(resolved_info or "")
+    )
     user_keys = {
         k
         for k in (
@@ -407,6 +651,7 @@ def _find_target_gate(
     rows: List[BuildApprovalRecord],
     stage_name: Optional[str] = None,
     gate_slug: Optional[str] = None,
+    allow_single_fallback: bool = False,
 ) -> Optional[BuildApprovalRecord]:
     if not rows:
         return None
@@ -427,6 +672,10 @@ def _find_target_gate(
     if not stage_name and not gate_slug:
         waiting = [r for r in rows if r.status == "WaitingApproval"]
         return waiting[0] if waiting else rows[0]
+    if allow_single_fallback and len(rows) == 1:
+        return rows[0]
+    if len(rows) == 1 and (rows[0].stage_name or "").strip().lower() == "manual approval":
+        return rows[0]
     return None
 
 
@@ -473,11 +722,11 @@ def decide_build_approval(
         db, sub, pipeline_id, build_number, branch=branch
     )
     is_mb = pipeline.pipeline_type == "Multibranch"
-    rec = _find_target_gate(rows, stage_name=stage_name)
+    rec = _find_target_gate(rows, stage_name=stage_name, allow_single_fallback=(len(rows) == 1))
     if not rec:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval gate not found for this build.")
 
-    wf_st = wf_stages.get(rec.stage_name)
+    wf_st = _lookup_wf_stage(wf_stages, rec.stage_name)
     _, is_expired = _compute_gate_expiry(rec, wf_st=wf_st, build_details=build_details)
     if is_expired and rec.status == "WaitingApproval":
         rec.status = "Expired"
@@ -558,7 +807,16 @@ def decide_build_approval(
                 pending = client.get_pending_input_actions(
                     pipeline.jenkins_job_path, build_number, branch=target_branch, is_multibranch=is_mb
                 )
-                if pending:
+                matched_inp = _match_pending_input_for_gate(
+                    gate={"stage_name": rec.stage_name, "approval_name": rec.approval_name},
+                    wf_st=wf_st,
+                    pending_inputs=pending,
+                    wf_stages=wf_stages,
+                    total_gates=max(1, len(rows)),
+                )
+                if matched_inp:
+                    input_id = str(matched_inp.get("id") or "")
+                elif pending and len(pending) == 1:
                     input_id = str(pending[0].get("id") or "")
             if not input_id:
                 raise HTTPException(
@@ -642,6 +900,11 @@ def _format_public_review_payload(
         denial_reason = "You have already submitted your decision for this approval stage."
     elif is_expired or rec.status in ("Expired", "TimedOut"):
         denial_reason = "This approval link has expired."
+    elif rec.status == "Pending":
+        denial_reason = (
+            "This approval stage is pending in Jenkins and not yet waiting on the interactive approval step. "
+            "Click Refresh Status once Jenkins reaches this stage."
+        )
     elif rec.status != "WaitingApproval":
         denial_reason = f"This approval stage is already '{rec.status}'."
 
@@ -717,14 +980,19 @@ def get_approval_review_context(
     pipeline, _, rows, wf_stages, build_details = _sync_build_approvals_internal(
         db, sub, pipeline_id, build_number, branch=clean_branch or None
     )
-    rec = _find_target_gate(rows, stage_name=stage, gate_slug=gate)
+    rec = _find_target_gate(
+        rows,
+        stage_name=stage,
+        gate_slug=gate,
+        allow_single_fallback=(len(rows) == 1),
+    )
     if not rec:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Approval gate not found for this pipeline build and stage.",
         )
 
-    wf_st = wf_stages.get(rec.stage_name)
+    wf_st = _lookup_wf_stage(wf_stages, rec.stage_name)
     expires_at, is_expired = _compute_gate_expiry(rec, wf_st=wf_st, build_details=build_details)
     if is_expired and rec.status == "WaitingApproval":
         rec.status = "Expired"
@@ -802,10 +1070,10 @@ def submit_approval_review_decision(
     pipeline, _, rows, wf_stages, build_details = _sync_build_approvals_internal(
         db, sub, pipeline_id, build_number, branch=branch
     )
-    rec = _find_target_gate(rows, stage_name=stage_name)
+    rec = _find_target_gate(rows, stage_name=stage_name, allow_single_fallback=(len(rows) == 1))
     if not rec:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval gate not found.")
-    wf_st = wf_stages.get(rec.stage_name)
+    wf_st = _lookup_wf_stage(wf_stages, rec.stage_name)
     expires_at, is_expired = _compute_gate_expiry(rec, wf_st=wf_st, build_details=build_details)
     return _format_public_review_payload(
         pipeline=pipeline,
@@ -829,3 +1097,4 @@ def list_pending_workspace_approvals(db: Session, sub: Subscription) -> List[Dic
         .all()
     )
     return [to_approval_response(r) for r in rows]
+

@@ -918,3 +918,289 @@ def test_public_ngrok_host_restricts_non_approval_api_routes(client, monkeypatch
         get_settings.cache_clear()
 
 
+def test_multibranch_branch_configuration_origin_prefix_and_double_encoded_slash(client, db_session, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setenv("APPROVAL_PUBLIC_BASE_URL", "https://public-approvals.ngrok-free.app")
+    get_settings.cache_clear()
+    try:
+        session, _ = db_session
+        data = _seed_tenant_with_users(session)
+        sub = data["sub"]
+
+        # Mirrors AppContext.tsx payload: branchConfigs inside branch_configuration,
+        # pipeline_configuration.stages empty and no multibranchConfig key.
+        pipeline = Pipeline(
+            subscription_id=sub.id,
+            jenkins_instance_id=data["jenkins"].id,
+            pipeline_name="Payments Multibranch",
+            identifier="payments_mb",
+            pipeline_type="Multibranch",
+            repository_url="https://github.com/acme/payments",
+            branch_configuration={
+                "selectedBranches": ["feature/login"],
+                "sharedStages": [],
+                "branchConfigs": {
+                    "feature/login": {
+                        "stages": [
+                            {
+                                "id": "st_prod",
+                                "name": "Staging Approval",
+                                "steps": [
+                                    {
+                                        "id": "step_prod",
+                                        "type": "ManualApproval",
+                                        "name": "Staging Approval",
+                                        "enabled": True,
+                                        "config": {
+                                            "approvalName": "Staging Approval",
+                                            "approvalChannel": "email",
+                                            "accessMode": "native_jenkins",
+                                            "approvers": [data["approver2"].username],
+                                            "approverDetails": [
+                                                {
+                                                    "userId": data["approver2"].id,
+                                                    "username": data["approver2"].username,
+                                                    "email": data["approver2"].email,
+                                                    "jenkinsUsername": data["approver2"].username,
+                                                }
+                                            ],
+                                            "timeoutValue": 24,
+                                            "timeoutUnit": "HOURS",
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+            },
+            pipeline_configuration={
+                "name": "Payments Multibranch",
+                "stages": [],
+            },
+            jenkins_job_path="mb-payments_mb",
+            status="READY",
+        )
+        session.add(pipeline)
+        session.commit()
+
+        jenkins_base = "https://jenkins.acme.example.com"
+        with respx.mock(assert_all_called=False) as mock:
+            # Single-encoded branch path returns 404; double-encoded succeeds
+            mock.get(f"{jenkins_base}/job/mb-payments_mb/job/feature%2Flogin/7/wfapi/pendingInputActions").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/mb-payments_mb/job/feature%252Flogin/7/wfapi/pendingInputActions").mock(
+                return_value=Response(
+                    200,
+                    json=[
+                        {
+                            "id": "StageGate7",
+                            "message": "Approve Staging Approval?",
+                            "proceedUrl": "/job/mb-payments_mb/job/feature%252Flogin/7/input/StageGate7/proceedEmpty",
+                        }
+                    ],
+                )
+            )
+            mock.get(f"{jenkins_base}/job/mb-payments_mb/job/feature%2Flogin/7/api/json").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/mb-payments_mb/job/feature%252Flogin/7/api/json").mock(
+                return_value=Response(200, json={"building": True, "result": None})
+            )
+            mock.get(f"{jenkins_base}/job/mb-payments_mb/job/feature%252Flogin/7/wfapi/describe").mock(
+                return_value=Response(
+                    200,
+                    json={"stages": [{"name": "Staging Approval", "status": "PAUSED_PENDING_INPUT"}]},
+                )
+            )
+            mock.get(f"{jenkins_base}/crumbIssuer/api/json").mock(
+                return_value=Response(200, json={"crumbRequestField": "Jenkins-Crumb", "crumb": "c7"})
+            )
+            proceed_route = mock.post(
+                f"{jenkins_base}/job/mb-payments_mb/job/feature%252Flogin/7/input/StageGate7/proceedEmpty"
+            ).mock(return_value=Response(200))
+
+            # Query with origin/ prefix from GIT_BRANCH -> resolves to feature/login gate cleanly
+            review = client.get(
+                f"/api/approvals/review?pipeline={pipeline.id}&branch=origin/feature/login&build=7&stage=Staging%20Approval",
+                headers=data["headers_approver2"],
+            )
+            assert review.status_code == 200
+            r_body = review.json()
+            assert r_body["branch"] == "feature/login"
+            assert r_body["stage_name"] == "Staging Approval"
+            assert r_body["can_approve"] is True
+            assert r_body["approval_token"]
+
+            decision_res = client.post(
+                "/api/approvals/review/decision",
+                headers=data["headers_approver2"],
+                json={"approval_token": r_body["approval_token"], "decision": "approve", "comment": "Ship it"},
+            )
+            assert decision_res.status_code == 200
+            d_body = decision_res.json()
+            assert d_body["approval"]["status"] == "Approved"
+            assert proceed_route.call_count == 1
+    finally:
+        monkeypatch.delenv("APPROVAL_PUBLIC_BASE_URL", raising=False)
+        get_settings.cache_clear()
+
+
+def test_single_branch_origin_prefix_leaf_job_and_pending_fallback(client, db_session, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setenv("APPROVAL_PUBLIC_BASE_URL", "https://public-approvals.ngrok-free.app")
+    get_settings.cache_clear()
+    try:
+        session, _ = db_session
+        data = _seed_tenant_with_users(session)
+        sub = data["sub"]
+
+        # SingleBranch pipeline where jenkins_job_path has namespace prefix ("tenant-ns/my-single-app"),
+        # Jenkins actually hosts the job at root "/job/my-single-app", and email link passes branch=origin/main or HEAD.
+        pipeline = Pipeline(
+            subscription_id=sub.id,
+            jenkins_instance_id=data["jenkins"].id,
+            pipeline_name="Single Branch Orders",
+            identifier="my-single-app",
+            pipeline_type="SingleBranch",
+            repository_url="https://github.com/acme/orders",
+            branch_configuration={
+                "branch": "main",
+            },
+            pipeline_configuration={
+                "name": "Single Branch Orders",
+                "stages": [
+                    {
+                        "id": "st_sb_prod",
+                        "name": "Production Approval",
+                        "steps": [
+                            {
+                                "id": "step_sb_prod",
+                                "type": "ManualApproval",
+                                "name": "Production Approval",
+                                "enabled": True,
+                                "config": {
+                                    "approvalName": "Production Approval",
+                                    "approvalChannel": "email",
+                                    "accessMode": "native_jenkins",
+                                    "approvers": [data["approver2"].username],
+                                    "approverDetails": [
+                                        {
+                                            "userId": data["approver2"].id,
+                                            "username": data["approver2"].username,
+                                            "email": data["approver2"].email,
+                                            "jenkinsUsername": data["approver2"].username,
+                                        }
+                                    ],
+                                    "timeoutValue": 24,
+                                    "timeoutUnit": "HOURS",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+            jenkins_job_path="tenant-ns/my-single-app",
+            status="READY",
+        )
+        session.add(pipeline)
+        session.commit()
+
+        jenkins_base = "https://jenkins.acme.example.com"
+        with respx.mock(assert_all_called=False) as mock:
+            # Foldered path returns 404, root leaf job "/job/my-single-app" succeeds
+            mock.get(f"{jenkins_base}/job/tenant-ns/job/my-single-app/14/wfapi/pendingInputActions").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/14/wfapi/pendingInputActions").mock(
+                return_value=Response(
+                    200,
+                    json=[
+                        {
+                            "id": "SingleGate14",
+                            "message": "Approve Production Approval?",
+                            "proceedUrl": "/job/my-single-app/14/input/SingleGate14/proceedEmpty",
+                        }
+                    ],
+                )
+            )
+            mock.get(f"{jenkins_base}/job/tenant-ns/job/my-single-app/14/api/json").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/14/api/json").mock(
+                return_value=Response(200, json={"building": True, "result": None})
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/14/wfapi/describe").mock(
+                return_value=Response(
+                    200,
+                    json={"stages": [{"name": "Production Approval", "status": "PAUSED_PENDING_INPUT"}]},
+                )
+            )
+            mock.get(f"{jenkins_base}/crumbIssuer/api/json").mock(
+                return_value=Response(200, json={"crumbRequestField": "Jenkins-Crumb", "crumb": "c14"})
+            )
+            proceed_route = mock.post(
+                f"{jenkins_base}/job/my-single-app/14/input/SingleGate14/proceedEmpty"
+            ).mock(return_value=Response(200))
+
+            # Query with origin/main resolves cleanly to configured branch "main"
+            review_origin = client.get(
+                f"/api/approvals/review?pipeline={pipeline.id}&branch=origin/main&build=14&stage=Production%20Approval",
+                headers=data["headers_approver2"],
+            )
+            assert review_origin.status_code == 200
+            r_body = review_origin.json()
+            assert r_body["branch"] == "main"
+            assert r_body["stage_name"] == "Production Approval"
+            assert r_body["status"] == "WaitingApproval"
+            assert r_body["can_approve"] is True
+            assert r_body["approval_token"]
+
+            # Query with detached HEAD also resolves cleanly to configured branch "main"
+            review_head = client.get(
+                f"/api/approvals/review?pipeline={pipeline.id}&branch=HEAD&build=14&stage=Production%20Approval",
+                headers=data["headers_approver2"],
+            )
+            assert review_head.status_code == 200
+            assert review_head.json()["branch"] == "main"
+
+            decision_res = client.post(
+                "/api/approvals/review/decision",
+                headers=data["headers_approver2"],
+                json={"approval_token": r_body["approval_token"], "decision": "approve", "comment": "Approved single branch"},
+            )
+            assert decision_res.status_code == 200
+            assert decision_res.json()["approval"]["status"] == "Approved"
+            assert proceed_route.call_count == 1
+
+            # Build 15 where Jenkins is unreachable / 404 still returns Pending 200 instead of 404
+            mock.get(f"{jenkins_base}/job/tenant-ns/job/my-single-app/15/wfapi/pendingInputActions").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/15/wfapi/pendingInputActions").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/15/api/json").mock(
+                return_value=Response(404)
+            )
+            mock.get(f"{jenkins_base}/job/my-single-app/15/wfapi/describe").mock(
+                return_value=Response(404)
+            )
+            review_pending = client.get(
+                f"/api/approvals/review?pipeline={pipeline.id}&branch=&build=15&stage=Production%20Approval",
+                headers=data["headers_approver2"],
+            )
+            assert review_pending.status_code == 200
+            p_body = review_pending.json()
+            assert p_body["branch"] == "main"
+            assert p_body["status"] == "Pending"
+            assert p_body["can_approve"] is False
+    finally:
+        monkeypatch.delenv("APPROVAL_PUBLIC_BASE_URL", raising=False)
+        get_settings.cache_clear()
+
+
+

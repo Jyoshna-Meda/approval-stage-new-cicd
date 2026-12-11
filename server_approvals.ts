@@ -530,16 +530,95 @@ println('DEVFORGE_SMTP_SYNC_OK')
   return { ok: true, status: 'Synced', error: null };
 }
 
+function stripBranchPrefix(value: string): string {
+  let clean = String(value || '').trim();
+  for (const prefix of ['refs/heads/', 'origin/']) {
+    if (clean.startsWith(prefix) && clean.length > prefix.length) {
+      clean = clean.slice(prefix.length);
+    }
+  }
+  return clean;
+}
+
+function lookupBranchEntry(branchConfigs: Record<string, any> | undefined, branch: string): any {
+  if (!branchConfigs || typeof branchConfigs !== 'object') return {};
+  const raw = String(branch || '').trim();
+  const stripped = stripBranchPrefix(raw);
+  for (const cand of [raw, stripped]) {
+    if (cand && branchConfigs[cand] && typeof branchConfigs[cand] === 'object') {
+      return branchConfigs[cand];
+    }
+  }
+  const lowerMap = new Map<string, any>();
+  for (const [k, v] of Object.entries(branchConfigs)) {
+    if (v && typeof v === 'object') {
+      lowerMap.set(k.trim().toLowerCase(), v);
+    }
+  }
+  for (const cand of [raw, stripped]) {
+    if (cand && lowerMap.has(cand.toLowerCase())) {
+      return lowerMap.get(cand.toLowerCase());
+    }
+  }
+  return {};
+}
+
+function resolveStagesFromBranchEntry(branchCfg: any, sharedStages: any[]): any[] {
+  if (Array.isArray(branchCfg?.stages) && branchCfg.stages.length > 0) {
+    return branchCfg.stages;
+  }
+  if (Array.isArray(branchCfg?.nodes) && branchCfg.nodes.length > 0) {
+    const sharedById = new Map<string, any>();
+    for (const st of sharedStages || []) {
+      if (st?.id) sharedById.set(String(st.id), st);
+    }
+    const resolved: any[] = [];
+    for (const node of branchCfg.nodes) {
+      if (!node || node.enabled === false) continue;
+      if (node.kind === 'local' && node.stage) {
+        resolved.push(node.stage);
+      } else if (node.sharedStageId && sharedById.has(String(node.sharedStageId))) {
+        resolved.push(sharedById.get(String(node.sharedStageId)));
+      }
+    }
+    if (resolved.length > 0) return resolved;
+  }
+  return [];
+}
+
 function extractApprovalGatesFromPipeline(pRow: any, branch: string) {
   const pipeCfg = JSON.parse(pRow.pipeline_configuration || '{}');
   const branchCfgAll = JSON.parse(pRow.branch_configuration || '{}');
-  const branchCfg = (branchCfgAll.branchConfigs || {})[branch] || {};
-  const stages =
-    branchCfg.stages ||
-    pipeCfg.stages ||
+  const mergedBranchConfigs: Record<string, any> = {
+    ...(pipeCfg.multibranchConfig?.branchConfigs || {}),
+    ...(branchCfgAll.branchConfigs || {}),
+  };
+  const sharedStages =
     branchCfgAll.sharedStages ||
     pipeCfg.multibranchConfig?.sharedStages ||
     [];
+  const branchCfg = lookupBranchEntry(mergedBranchConfigs, branch);
+  const singleBranchStages =
+    pipeCfg.stages ||
+    branchCfgAll.stages ||
+    pipeCfg.singleBranchRepo?.stages ||
+    [];
+  let stages: any[] = [];
+  if (pRow.pipeline_type && pRow.pipeline_type !== 'Multibranch') {
+    stages = singleBranchStages.length
+      ? singleBranchStages
+      : resolveStagesFromBranchEntry(branchCfg, sharedStages);
+    if (!stages.length) stages = sharedStages;
+  } else {
+    stages = resolveStagesFromBranchEntry(branchCfg, sharedStages);
+    if (!stages.length) {
+      stages = sharedStages.length ? sharedStages : singleBranchStages;
+    }
+  }
+  if (!stages.length && Object.keys(mergedBranchConfigs).length === 1) {
+    const onlyEntry = Object.values(mergedBranchConfigs)[0];
+    stages = resolveStagesFromBranchEntry(onlyEntry, sharedStages);
+  }
   const gates: any[] = [];
   for (const st of stages) {
     for (const s of st.steps || []) {
@@ -577,7 +656,9 @@ function extractApprovalGatesFromPipeline(pRow: any, branch: string) {
         const mins = unit.startsWith('DAY') ? val * 1440 : unit.startsWith('MIN') ? val : val * 60;
         gates.push({
           stage_name: st.name || s.name || 'Approval',
+          step_name: s.name || c.approvalName || 'Manual Approval',
           approval_name: c.approvalName || s.name || st.name || 'Manual Approval',
+          approval_message: c.approvalMessage || `Approve ${c.approvalName || s.name || 'Approval'}?`,
           access_mode: c.accessMode || 'native_jenkins',
           approval_channel: String(c.approvalChannel || 'email').toLowerCase(),
           approval_policy: c.approvalPolicy || (Number(c.minApprovals) > 1 ? 'MinimumN' : 'Any'),
@@ -1106,13 +1187,36 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
   // Build-Specific Approval State & Decisions (Observing Jenkins Input API)
   // ---------------------------------------------------------------------------
   function buildJobSegments(jobIdentifier: string, branch: string, isMb: boolean): string[] {
-    const cleanId = encodeURIComponent(String(jobIdentifier || '').trim().replace(/^\/+|\/+$/g, ''));
-    if (!isMb) return [`/job/${cleanId}`];
+    const cleanRaw = String(jobIdentifier || '').trim().replace(/^\/+|\/+$/g, '');
+    const basePaths = [`/job/${encodeURIComponent(cleanRaw)}`];
+    if (cleanRaw.includes('/')) {
+      const parts = cleanRaw.split('/').filter(Boolean);
+      if (parts.length > 1) {
+        basePaths.push(`/job/${parts.map((p) => encodeURIComponent(p)).join('/job/')}`);
+        const leaf = parts[parts.length - 1];
+        basePaths.push(`/job/${encodeURIComponent(leaf)}`);
+        if (isMb && !leaf.startsWith('mb-')) {
+          basePaths.push(`/job/${encodeURIComponent(`mb-${leaf}`)}`);
+        }
+      }
+    } else if (isMb && cleanRaw && !cleanRaw.startsWith('mb-')) {
+      basePaths.push(`/job/${encodeURIComponent(`mb-${cleanRaw}`)}`);
+    }
+    if (!isMb) return Array.from(new Set(basePaths));
+
     const cleanBranch = String(branch || 'main').trim() || 'main';
-    const single = `/job/${cleanId}/job/${encodeURIComponent(cleanBranch)}`;
-    if (!cleanBranch.includes('/')) return [single];
-    const doubleEnc = `/job/${cleanId}/job/${encodeURIComponent(encodeURIComponent(cleanBranch))}`;
-    return [single, doubleEnc];
+    const strippedBranch = stripBranchPrefix(cleanBranch);
+    const branchCandidates = Array.from(new Set([cleanBranch, strippedBranch].filter(Boolean)));
+    const segments: string[] = [];
+    for (const base of basePaths) {
+      for (const br of branchCandidates) {
+        segments.push(`${base}/job/${encodeURIComponent(br)}`);
+        if (br.includes('/')) {
+          segments.push(`${base}/job/${encodeURIComponent(encodeURIComponent(br))}`);
+        }
+      }
+    }
+    return Array.from(new Set(segments));
   }
 
   async function fetchJenkinsBuildContext(
@@ -1166,6 +1270,15 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     return { pendingInputs, wfStages, buildDetails };
   }
 
+  function lookupWfStage(wfStages: Map<string, any>, stageName: string): any {
+    if (wfStages.has(stageName)) return wfStages.get(stageName);
+    const norm = String(stageName || '').trim().toLowerCase();
+    for (const [k, v] of wfStages.entries()) {
+      if (k.trim().toLowerCase() === norm) return v;
+    }
+    return undefined;
+  }
+
   function matchPendingInputForGate(
     gate: any,
     gateIdx: number,
@@ -1174,16 +1287,30 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     wfStages: Map<string, any>
   ): any | null {
     if (!pendingInputs.length) return null;
-    for (const pi of pendingInputs) {
-      if (pi.stage && String(pi.stage) === String(gate.stage_name)) return pi;
-      if (pi.message && gate.approval_name && String(pi.message) === String(gate.approval_name)) return pi;
-      const pid = String(pi.id || '');
-      if (pid && String(pi.proceedUrl || '').includes(pid) && pendingInputs.length === 1) {
-        // only fall through below if single stage or paused
+    const wfSt = lookupWfStage(wfStages, gate.stage_name);
+    if (wfSt) {
+      const wfStatus = String(wfSt.status || '').toUpperCase();
+      if (wfStatus && wfStatus !== 'PAUSED_PENDING_INPUT' && wfStatus !== 'IN_PROGRESS') {
+        return null;
       }
     }
-    const wfSt = wfStages.get(gate.stage_name);
-    if (wfSt && String(wfSt.status || '').toUpperCase() === 'PAUSED_PENDING_INPUT') {
+
+    const keys = new Set(
+      [gate.approval_message, gate.approval_name, gate.stage_name, gate.step_name]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+    for (const pi of pendingInputs) {
+      const piStage = String(pi.stage || '').trim().toLowerCase();
+      const piMsg = String(pi.message || '').trim().toLowerCase();
+      if ((piStage && keys.has(piStage)) || (piMsg && keys.has(piMsg))) {
+        return pi;
+      }
+    }
+    if (wfSt && ['PAUSED_PENDING_INPUT', 'IN_PROGRESS'].includes(String(wfSt.status || '').toUpperCase())) {
+      return pendingInputs[0];
+    }
+    if (totalGates === 1 && pendingInputs.length === 1) {
       return pendingInputs[0];
     }
     if (totalGates === 1 && !wfSt && gateIdx === 0) {
@@ -1218,11 +1345,21 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     return { expiresAt, isExpired };
   }
 
-  function findTargetGate(rows: any[], stageName?: string | null, gateSlug?: string | null): any | null {
+  function findTargetGate(
+    rows: any[],
+    stageName?: string | null,
+    gateSlug?: string | null,
+    allowSingleFallback = false
+  ): any | null {
     if (!rows.length) return null;
     const normStage = String(stageName || '').trim();
     if (normStage) {
-      const exact = rows.find((r) => r.stage_name === normStage || r.approval_name === normStage);
+      const lowerStage = normStage.toLowerCase();
+      const exact = rows.find(
+        (r) =>
+          String(r.stage_name || '').trim().toLowerCase() === lowerStage ||
+          String(r.approval_name || '').trim().toLowerCase() === lowerStage
+      );
       if (exact) return exact;
       const slugNorm = slugify(normStage);
       const bySlug = rows.find(
@@ -1240,6 +1377,12 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     }
     if (!normStage && !normGate) {
       return rows.find((r) => r.status === 'WaitingApproval') || rows[0];
+    }
+    if (allowSingleFallback && rows.length === 1) {
+      return rows[0];
+    }
+    if (rows.length === 1 && String(rows[0].stage_name || '').trim().toLowerCase() === 'manual approval') {
+      return rows[0];
     }
     return null;
   }
@@ -1282,6 +1425,75 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     }
   }
 
+  function resolveTargetBranchForPipeline(
+    subId: string,
+    pRow: any,
+    buildNumber: number,
+    branch?: string
+  ): string {
+    const bCfgAll = JSON.parse(pRow.branch_configuration || '{}');
+    const pipeCfg = JSON.parse(pRow.pipeline_configuration || '{}');
+    const cleanBranch = String(branch || '').trim();
+    const raw = ['null', 'none', 'undefined', 'head', 'detached', 'detached-head'].includes(cleanBranch.toLowerCase()) ? '' : cleanBranch;
+    const stripped = stripBranchPrefix(raw);
+
+    const known: string[] = [];
+    for (const candidateList of [
+      bCfgAll.selectedBranches || [],
+      Object.keys(bCfgAll.branchConfigs || {}),
+      pipeCfg.multibranchConfig?.selectedBranches || [],
+      Object.keys(pipeCfg.multibranchConfig?.branchConfigs || {}),
+      [bCfgAll.branch, pipeCfg.singleBranch, pipeCfg.singleBranchRepo?.branch],
+    ]) {
+      for (const b of candidateList) {
+        const bStr = String(b || '').trim();
+        if (bStr && !known.includes(bStr)) known.push(bStr);
+      }
+    }
+
+    if (raw) {
+      if (known.includes(raw)) return raw;
+      if (known.includes(stripped)) return stripped;
+      const lowerMap = new Map(known.map((k) => [k.toLowerCase(), k]));
+      if (lowerMap.has(raw.toLowerCase())) return lowerMap.get(raw.toLowerCase())!;
+      if (lowerMap.has(stripped.toLowerCase())) return lowerMap.get(stripped.toLowerCase())!;
+    }
+
+    const existingRows = db
+      .prepare(
+        'SELECT branch FROM build_approval_records WHERE subscription_id = ? AND pipeline_id = ? AND build_number = ?'
+      )
+      .all(subId, pRow.id, buildNumber) as Array<{ branch: string }>;
+    if (existingRows.length > 0) {
+      if (!raw) return existingRows[0].branch;
+      for (const r of existingRows) {
+        const rb = String(r.branch || '').trim();
+        if (
+          rb === raw ||
+          rb === stripped ||
+          stripBranchPrefix(rb).toLowerCase() === stripped.toLowerCase()
+        ) {
+          return rb;
+        }
+      }
+    }
+
+    const execRow = db
+      .prepare(
+        'SELECT branch FROM pipeline_executions WHERE subscription_id = ? AND pipeline_id = ? AND build_number = ? ORDER BY started_at DESC LIMIT 1'
+      )
+      .get(subId, pRow.id, buildNumber) as { branch?: string } | undefined;
+    if (execRow?.branch) {
+      const eb = execRow.branch.trim();
+      if (!raw || eb === raw || eb === stripped || stripBranchPrefix(eb).toLowerCase() === stripped.toLowerCase()) {
+        return eb;
+      }
+    }
+
+    if (stripped) return stripped;
+    return known[0] || 'main';
+  }
+
   async function syncAndListBuildApprovalsInternal(
     subId: string,
     pipelineId: string,
@@ -1294,12 +1506,7 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     if (!pRow) throw new HttpError(404, 'Pipeline not found.');
 
     const isMb = pRow.pipeline_type === 'Multibranch';
-    const bCfgAll = JSON.parse(pRow.branch_configuration || '{}');
-    const cleanBranch = String(branch || '').trim();
-    const resolvedBranch = ['null', 'none', 'undefined'].includes(cleanBranch.toLowerCase())
-      ? ''
-      : cleanBranch;
-    const targetBranch = resolvedBranch || (bCfgAll.selectedBranches || [])[0] || bCfgAll.branch || 'main';
+    const targetBranch = resolveTargetBranchForPipeline(subId, pRow, buildNumber, branch);
     const configuredGates = extractApprovalGatesFromPipeline(pRow, targetBranch);
 
     let pendingInputs: any[] = [];
@@ -1319,14 +1526,21 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
       buildDetails = ctx.buildDetails;
     }
 
+    const existingForBuild = db
+      .prepare(
+        'SELECT * FROM build_approval_records WHERE subscription_id = ? AND pipeline_id = ? AND branch = ? AND build_number = ?'
+      )
+      .all(subId, pipelineId, targetBranch, buildNumber) as any[];
+    const existingByLower = new Map<string, any>(
+      existingForBuild.map((r) => [String(r.stage_name || '').trim().toLowerCase(), r])
+    );
+
     const now = nowIso();
     for (let idx = 0; idx < configuredGates.length; idx++) {
       const gate = configuredGates[idx];
-      const rec = db
-        .prepare(
-          'SELECT * FROM build_approval_records WHERE subscription_id = ? AND pipeline_id = ? AND branch = ? AND build_number = ? AND stage_name = ?'
-        )
-        .get(subId, pipelineId, targetBranch, buildNumber, gate.stage_name) as any;
+      const rec =
+        existingForBuild.find((r) => r.stage_name === gate.stage_name) ||
+        existingByLower.get(String(gate.stage_name || '').trim().toLowerCase());
 
       const matchedInput = matchPendingInputForGate(
         gate,
@@ -1335,20 +1549,21 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
         pendingInputs,
         wfStages
       );
-      const wfSt = wfStages.get(gate.stage_name);
+      const wfSt = lookupWfStage(wfStages, gate.stage_name);
       const wfStatus = String(wfSt?.status || '').toUpperCase();
 
       if (!rec) {
         const recId = makeId('apr');
-        const initialStatus = matchedInput
-          ? 'WaitingApproval'
-          : wfStatus === 'SUCCESS'
-          ? 'Approved'
-          : wfStatus === 'FAILED'
-          ? 'Rejected'
-          : wfStatus === 'ABORTED'
-          ? 'Aborted'
-          : 'Pending';
+        const initialStatus =
+          matchedInput || wfStatus === 'PAUSED_PENDING_INPUT'
+            ? 'WaitingApproval'
+            : wfStatus === 'SUCCESS'
+            ? 'Approved'
+            : wfStatus === 'FAILED'
+            ? 'Rejected'
+            : wfStatus === 'ABORTED'
+            ? 'Aborted'
+            : 'Pending';
         db.prepare(
           `INSERT INTO build_approval_records (
             id, subscription_id, pipeline_id, branch, build_number, stage_name, approval_name,
@@ -1397,6 +1612,71 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
           now,
           rec.id
         );
+      } else if (wfStatus === 'SUCCESS' && (rec.status === 'WaitingApproval' || rec.status === 'Pending')) {
+        db.prepare(
+          `UPDATE build_approval_records SET status = 'Approved', decided_at = COALESCE(decided_at, ?), updated_at = ? WHERE id = ?`
+        ).run(now, now, rec.id);
+      }
+    }
+
+    const currentAfterSync = db
+      .prepare(
+        'SELECT * FROM build_approval_records WHERE subscription_id = ? AND pipeline_id = ? AND branch = ? AND build_number = ?'
+      )
+      .all(subId, pipelineId, targetBranch, buildNumber) as any[];
+    const hasWaiting = currentAfterSync.some((r) => r.status === 'WaitingApproval');
+    const recordedInputIds = new Set(currentAfterSync.map((r) => r.jenkins_input_id).filter(Boolean));
+    const unmatchedInputs = pendingInputs.filter(
+      (pi) => pi && typeof pi === 'object' && !recordedInputIds.has(String(pi.id || ''))
+    );
+    if (!hasWaiting && unmatchedInputs.length > 0) {
+      const inp = unmatchedInputs[0];
+      let pausedWf: string | null = null;
+      for (const [stName, stObj] of wfStages.entries()) {
+        if (String(stObj?.status || '').toUpperCase() === 'PAUSED_PENDING_INPUT') {
+          pausedWf = stName;
+          break;
+        }
+      }
+      const fallbackStage = String(inp.stage || pausedWf || 'Manual Approval');
+      const existingFb = currentAfterSync.find(
+        (r) => String(r.stage_name || '').trim().toLowerCase() === fallbackStage.trim().toLowerCase()
+      );
+      if (existingFb) {
+        if (!['Approved', 'Rejected', 'Expired', 'TimedOut'].includes(existingFb.status)) {
+          db.prepare(
+            `UPDATE build_approval_records SET jenkins_input_id = ?, jenkins_proceed_url = ?, jenkins_abort_url = ?, status = 'WaitingApproval', updated_at = ? WHERE id = ?`
+          ).run(
+            String(inp.id || '') || existingFb.jenkins_input_id,
+            String(inp.proceedUrl || '') || existingFb.jenkins_proceed_url,
+            String(inp.abortUrl || '') || existingFb.jenkins_abort_url,
+            now,
+            existingFb.id
+          );
+        }
+      } else {
+        db.prepare(
+          `INSERT INTO build_approval_records (
+            id, subscription_id, pipeline_id, branch, build_number, stage_name, approval_name,
+            jenkins_input_id, access_mode, approval_channel, approval_policy, min_approvals,
+            authorized_approvers_json, approvals_json, notification_status_json,
+            rejection_strategy, timeout_behavior, timeout_minutes, status,
+            jenkins_proceed_url, jenkins_abort_url, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'native_jenkins', 'email', 'Any', 1, '[]', '[]', '{}', 'Abort', 'Abort', 1440, 'WaitingApproval', ?, ?, ?, ?)`
+        ).run(
+          makeId('apr'),
+          subId,
+          pipelineId,
+          targetBranch,
+          buildNumber,
+          fallbackStage,
+          String(inp.message || fallbackStage),
+          String(inp.id || ''),
+          String(inp.proceedUrl || ''),
+          String(inp.abortUrl || ''),
+          now,
+          now
+        );
       }
     }
 
@@ -1433,12 +1713,12 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     const { pRow, targetBranch, rows, wfStages, buildDetails } =
       await syncAndListBuildApprovalsInternal(subId, pipelineId, buildNumber, branch || undefined);
 
-    const rawTarget = findTargetGate(rows, stageName);
+    const rawTarget = findTargetGate(rows, stageName, null, rows.length === 1);
     if (!rawTarget) {
       throw new HttpError(404, 'Approval gate not found for this build.');
     }
 
-    const wfSt = wfStages.get(rawTarget.stage_name);
+    const wfSt = lookupWfStage(wfStages, rawTarget.stage_name);
     const { isExpired } = computeGateExpiry(rawTarget, wfSt, buildDetails);
     if (isExpired && rawTarget.status === 'WaitingApproval') {
       const nowExp = nowIso();
@@ -1599,6 +1879,9 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
       denialReason = 'You have already submitted your decision for this approval stage.';
     } else if (isExpired || formatted.status === 'Expired' || formatted.status === 'TimedOut') {
       denialReason = 'This approval link has expired.';
+    } else if (formatted.status === 'Pending') {
+      denialReason =
+        'This approval stage is pending in Jenkins and not yet waiting on the interactive approval step. Click Refresh Status once Jenkins reaches this stage.';
     } else if (formatted.status !== 'WaitingApproval') {
       denialReason = `This approval stage is already '${formatted.status}'.`;
     }
@@ -1676,7 +1959,7 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
         throw new HttpError(404, 'Approval gate not found.');
       }
 
-      const cleanBranch = ['null', 'none', 'undefined'].includes(branch.toLowerCase()) ? '' : branch;
+      const cleanBranch = ['null', 'none', 'undefined', 'head', 'detached', 'detached-head'].includes(branch.toLowerCase()) ? '' : branch;
       const { pRow, rows, wfStages, buildDetails } = await syncAndListBuildApprovalsInternal(
         sub.id,
         pipelineId,
@@ -1684,12 +1967,12 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
         cleanBranch || undefined
       );
 
-      let rec = findTargetGate(rows, stage || null, gate || null);
+      let rec = findTargetGate(rows, stage || null, gate || null, rows.length === 1);
       if (!rec) {
         throw new HttpError(404, 'Approval gate not found for this pipeline build and stage.');
       }
 
-      const wfSt = wfStages.get(rec.stage_name);
+      const wfSt = lookupWfStage(wfStages, rec.stage_name);
       const { expiresAt, isExpired } = computeGateExpiry(rec, wfSt, buildDetails);
       if (isExpired && rec.status === 'WaitingApproval') {
         const nowExp = nowIso();
@@ -1836,3 +2119,4 @@ export function registerApprovalAndConnectorRoutes(app: Express, deps: ApprovalR
     }
   );
 }
+

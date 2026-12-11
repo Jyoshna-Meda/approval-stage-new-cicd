@@ -138,7 +138,7 @@ export const ApprovalReviewPage: React.FC = () => {
     setActionErrorMsg('');
     setActionSuccessMsg('');
     try {
-      const res = await apiRequest<{ approval: ApprovalReviewData }>(
+      const res = await apiRequest<{ approval?: ApprovalReviewData } | ApprovalReviewData>(
         '/api/approvals/review/decision',
         {
           method: 'POST',
@@ -149,14 +149,18 @@ export const ApprovalReviewPage: React.FC = () => {
           }),
         }
       );
-      setReview(res.approval);
+      const updatedReview: ApprovalReviewData =
+        res && typeof res === 'object' && 'approval' in res && res.approval
+          ? res.approval
+          : (res as ApprovalReviewData);
+      setReview(updatedReview);
       setConfirmAction(null);
       setComment('');
       if (confirmAction === 'approve') {
         setActionSuccessMsg(
-          res.approval.status === 'Approved'
+          updatedReview.status === 'Approved'
             ? 'Approval recorded and confirmed with Jenkins. Pipeline execution is resuming.'
-            : `Your approval vote has been recorded (${res.approval.approved_count}/${res.approval.required_approvals} required).`
+            : `Your approval vote has been recorded (${updatedReview.approved_count}/${updatedReview.required_approvals} required).`
         );
       } else {
         setActionSuccessMsg('Rejection recorded and submitted to Jenkins. Pipeline stage aborted.');
@@ -562,3 +566,4 @@ export const ApprovalReviewPage: React.FC = () => {
     </div>
   );
 };
+
